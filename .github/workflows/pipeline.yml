@@ -1,0 +1,155 @@
+name: IPL Predictor CI/CD
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build --tag ipl-predictor:test .
+      - name: Test predictor inside image
+        run: docker run --rm -v "$PWD/scripts/test_app.py:/app/test_app.py:ro" ipl-predictor:test python test_app.py
+      - name: Test player tools and Gemini tool exchange
+        run: docker run --rm -v "$PWD/scripts/test_player_tools.py:/app/test_player_tools.py:ro" ipl-predictor:test python test_player_tools.py
+      - name: Test external IPL fixtures and scorecards
+        run: docker run --rm -v "$PWD/scripts/test_sportmonks.py:/app/test_sportmonks.py:ro" ipl-predictor:test python test_sportmonks.py
+      - name: Test player profiles and Gemini diagnostics
+        run: docker run --rm -v "$PWD/scripts/test_player_profile.py:/app/test_player_profile.py:ro" ipl-predictor:test python test_player_profile.py
+      - name: Smoke-test running container
+        run: |
+          docker run -d --name app -p 127.0.0.1:8000:8000 ipl-predictor:test
+          if ! curl -fsS --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:8000/health; then
+            docker logs app
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:8000/ >/dev/null
+          python3 scripts/test_http.py
+      - name: Verify Prometheus scrape and Grafana provisioning
+        run: |
+          docker rm -f app
+          IPL_IMAGE=ipl-predictor:test docker compose up -d --no-build
+          for attempt in {1..40}; do
+            if curl -fsSG --data-urlencode 'query=up{job="ipl-predictor"}' http://localhost:9090/api/v1/query | jq -e 'any(.data.result[]; .value[1] == "1")' >/dev/null &&
+               curl -fsS -u admin:admin http://localhost:3000/api/dashboards/uid/ipl-predictor >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose logs --tail=40
+          exit 1
+      - name: Save tested image for deployment
+        if: github.ref == 'refs/heads/main'
+        run: docker save ipl-predictor:test | gzip -1 > tested-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: tested-image
+          path: tested-image.tar.gz
+          retention-days: 1
+
+  publish_dockerhub:
+    if: github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY || 'ipl-predictor' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-image
+      - name: Validate Docker Hub settings
+        run: |
+          : "${DOCKERHUB_USERNAME:?Set repository secret DOCKERHUB_USERNAME}"
+          : "${DOCKERHUB_REPOSITORY:?Set repository variable DOCKERHUB_REPOSITORY or use the default}"
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Publish tested image to Docker Hub
+        run: |
+          docker load < tested-image.tar.gz
+          image="$DOCKERHUB_USERNAME/$DOCKERHUB_REPOSITORY"
+          docker tag ipl-predictor:test "$image:$GITHUB_SHA"
+          docker tag ipl-predictor:test "$image:latest"
+          docker push "$image:$GITHUB_SHA"
+          docker push "$image:latest"
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != ''
+    needs: test
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ipl-predictor-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+      EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-image
+      - name: Validate deployment settings
+        run: |
+          : "${AWS_REGION:?Set repository variable AWS_REGION}"
+          : "${ECR_REPOSITORY:?Set repository variable ECR_REPOSITORY}"
+          : "${EC2_INSTANCE_ID:?Set repository variable EC2_INSTANCE_ID}"
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+      - name: Publish tested image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          docker load < tested-image.tar.gz
+          tag="$REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker tag ipl-predictor:test "$tag"
+          docker push "$tag"
+          image="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" | awk -v prefix="$REGISTRY/$ECR_REPOSITORY@" 'index($0, prefix)==1 {print; exit}')"
+          : "${image:?Unable to resolve ECR image digest}"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Deploy to EC2 through SSM
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          if [[ "$current_sha" != "$GITHUB_SHA" ]]; then
+            echo "A newer commit is on main. Skipping this deployment."
+            exit 0
+          fi
+          bundle="$(tar -czf - compose.yml monitoring | base64 -w0)"
+          printf -v args '%q %q %q' "$IMAGE" "$AWS_REGION" "$bundle"
+          script="$(base64 -w0 scripts/deploy.sh)"
+          parameters="$(jq -nc --arg command "printf %s '$script' | base64 -d | bash -s -- $args" '{commands:[$command],executionTimeout:["300"]}')"
+          id="$(aws ssm send-command --instance-ids "$EC2_INSTANCE_ID" --document-name AWS-RunShellScript --parameters "$parameters" --query Command.CommandId --output text)"
+          for attempt in {1..65}; do
+            if status="$(aws ssm get-command-invocation --command-id "$id" --instance-id "$EC2_INSTANCE_ID" --query Status --output text 2>ssm-error.log)"; then
+              case "$status" in
+                Pending|InProgress|Delayed|Cancelling) ;;
+                *) break ;;
+              esac
+            elif ! grep -q InvocationDoesNotExist ssm-error.log; then
+              cat ssm-error.log >&2
+              exit 1
+            fi
+            sleep 5
+          done
+          aws ssm get-command-invocation --command-id "$id" --instance-id "$EC2_INSTANCE_ID" --query '{status:Status,output:StandardOutputContent,errors:StandardErrorContent}'
+          [[ "$status" == Success ]]

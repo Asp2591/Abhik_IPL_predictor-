@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IPL Match Predictor</title>
+<style>
+:root { color-scheme:dark; font:16px system-ui; background:#0a1513; color:#eaf5ef }
+* { box-sizing:border-box }
+main { max-width:880px; margin:clamp(32px,8vw,100px) auto; padding:0 20px }
+header p, small { color:#9db9ae }
+h1 { font-size:clamp(2.1rem,7vw,3.8rem); letter-spacing:-.055em; margin:0 }
+form, section { padding:24px; border:1px solid #33554b; border-radius:16px; background:#12241f; margin:24px 0 }
+form { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
+label { display:grid; gap:8px }
+.wide,button { grid-column:1/-1 }
+select,button,input { width:100%; padding:12px; border-radius:8px; border:1px solid #42665b; background:#0a1513; color:inherit; font:inherit }
+button { background:#9ee8b4; color:#102519; font-weight:750; cursor:pointer }
+button:disabled { opacity:.55 }
+section label + label, section button { margin-top:12px }
+.score { display:flex; justify-content:space-between; gap:12px; margin:14px 0; font-weight:700 }
+.track { height:10px; background:#6ca9dd; border-radius:12px; overflow:hidden }
+.fill { height:100%; background:#9ee8b4 }
+table { width:100%; border-collapse:collapse; text-align:left }
+th,td { padding:10px 5px; border-bottom:1px solid #33554b }
+@media(max-width:550px) { form { grid-template-columns:1fr } }
+</style>
+</head>
+<body>
+<main>
+<header><h1>IPL Match Predictor</h1><p>Estimate pre-match win probabilities from IPL results.</p></header>
+<form id="match">
+<label>Team A<select id="first" required></select></label>
+<label>Team B<select id="second" required></select></label>
+<label class="wide">Venue<select id="venue" required></select></label>
+<button disabled>Predict match</button>
+</form>
+<p id="status" role="status"></p>
+<section id="result" hidden aria-labelledby="prediction">
+<h2 id="prediction">Win probability</h2>
+<div class="score"><span id="score-a"></span><span id="score-b"></span></div>
+<div class="track" aria-hidden="true"><div id="fill" class="fill"></div></div>
+<p id="explanation"></p>
+<table><thead><tr><th scope="col">Historical signal</th><th scope="col">Team A wins</th><th scope="col">Team B wins</th></tr></thead><tbody id="factors"></tbody></table>
+<p><small id="source"></small></p>
+</section>
+<section>
+<h2>Post-toss comparison</h2>
+<label>Toss winner<select id="toss-winner"></select></label>
+<label>Decision<select id="toss-decision"><option value="bat">Bat</option><option value="field">Bowl</option></select></label>
+<button type="button" id="compare" disabled>Compare probabilities</button>
+<p id="toss-output" role="status"></p>
+</section>
+<section>
+<h2>Ask the match analyst</h2>
+<label>Question<input id="question" maxlength="500" placeholder="Who has scored the most runs between these teams?"></label>
+<button type="button" id="ask" disabled>Ask analyst</button>
+<p><small>Try “Who is Dhoni?”, “Most runs against each other?”, “Who top-scored in their last match?”, or “When do they play next?”</small></p>
+<p id="answer" role="status"></p>
+<div id="player-evidence"></div>
+</section>
+<section>
+<h2>Model performance</h2>
+<label>Holdout season<select id="season"></select></label>
+<table><thead><tr><th>Model</th><th>Log loss ↓</th><th>Brier score ↓</th></tr></thead><tbody id="scores"></tbody></table>
+<p id="samples"></p>
+<svg id="calibration" viewBox="0 0 420 290" width="100%" style="max-width:500px" role="img" aria-label="Calibration chart comparing predicted and observed win rates"></svg>
+<p><small>Calibration points show predicted versus observed win rates for groups of matches. Green = pre-toss. Blue = post-toss. Dashed = ideal.</small></p>
+</section>
+<small>Match data from <a href="https://cricsheet.org/">Cricsheet</a>.</small>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const button = byId("match").querySelector("button");
+const status = byId("status");
+const result = byId("result");
+
+function populate(id, values, preferred) {
+  const select = byId(id);
+  select.replaceChildren(...values.map(value => new Option(value, value)));
+  if (values.includes(preferred)) select.value = preferred;
+}
+
+async function load() {
+  const response = await fetch("/api/options");
+  if (!response.ok) throw new Error("Unable to load match options.");
+  const data = await response.json();
+  const teams = [...new Set([...data.latest_season_teams, ...data.teams])];
+  populate("first", teams, "Mumbai Indians");
+  populate("second", teams, "Chennai Super Kings");
+  populate("venue", data.venues, data.venues.find(name => name.startsWith("Wankhede")));
+  button.disabled = false;
+  byId("compare").disabled = false;
+  byId("ask").disabled = false;
+  updateTossTeams();
+}
+load().catch(error => { status.textContent = error.message; });
+
+byId("match").addEventListener("submit", async event => {
+  event.preventDefault();
+  button.disabled = true;
+  result.hidden = true;
+  status.textContent = "Preparing match preview…";
+  try {
+    const response = await fetch("/api/preview", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({team_a:byId("first").value,team_b:byId("second").value,venue:byId("venue").value})
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Prediction failed.");
+    byId("score-a").textContent = data.team_a + " " + data.team_a_percent + "%";
+    byId("score-b").textContent = data.team_b + " " + data.team_b_percent + "%";
+    byId("fill").style.width = data.team_a_percent + "%";
+    byId("explanation").textContent = data.explanation;
+    byId("source").textContent = "Match data through " + data.data_through + " · " +
+      (data.explanation_source === "gemini" ? "AI-generated preview" : "Statistical preview");
+    const rows = data.factors.map(factor => {
+      const row = document.createElement("tr");
+      for (const value of [factor.name, ...[factor.team_a, factor.team_b].map(stats =>
+        stats.matches ? stats.wins + " / " + stats.matches : "No history")]) {
+        row.insertCell().textContent = value;
+      }
+      return row;
+    });
+    byId("factors").replaceChildren(...rows);
+    status.textContent = "";
+    result.hidden = false;
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+function selection() {
+  return {team_a:byId("first").value, team_b:byId("second").value, venue:byId("venue").value};
+}
+function updateTossTeams() {
+  const match = selection();
+  populate("toss-winner", [...new Set([match.team_a, match.team_b])], byId("toss-winner").value);
+  for (const id of ["toss-output", "answer", "player-evidence"]) byId(id).textContent = "";
+}
+for (const id of ["first", "second", "venue"]) byId(id).addEventListener("change", updateTossTeams);
+
+function action(buttonId, outputId, endpoint, payload, render) {
+  byId(buttonId).addEventListener("click", async () => {
+    const control = byId(buttonId);
+    const output = byId(outputId);
+    control.disabled = true;
+    const match = selection();
+    output.textContent = "Loading…";
+    if (outputId === "answer") byId("player-evidence").replaceChildren();
+    try {
+      const response = await fetch(endpoint, {method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({...match, ...payload()})});
+      const data = await response.json();
+      if (JSON.stringify(match) !== JSON.stringify(selection())) return;
+      if (!response.ok) throw Error(typeof data.detail === "string" ? data.detail : "Check the inputs and try again.");
+      output.textContent = render(data);
+    } catch (error) {
+      if (JSON.stringify(match) === JSON.stringify(selection())) output.textContent = error.message;
+    } finally {
+      control.disabled = false;
+    }
+  });
+}
+action("compare", "toss-output", "/api/post-toss", () => ({
+  toss_winner:byId("toss-winner").value, toss_decision:byId("toss-decision").value
+}), data => [data.team_a, data.team_b].map((team, i) =>
+  team + " " + data.pre_toss[i] + "% → " + data.post_toss[i] + "%").join(" · "));
+function appendEvidenceTable(caption, columns, values) {
+  const table = document.createElement("table");
+  table.createCaption().textContent = caption;
+  const header = table.createTHead().insertRow();
+  for (const title of columns) {
+    const cell = document.createElement("th");
+    cell.scope = "col";
+    cell.textContent = title;
+    header.append(cell);
+  }
+  const body = table.createTBody();
+  for (const valuesForRow of values) {
+    const row = body.insertRow();
+    for (const value of valuesForRow) row.insertCell().textContent = value ?? "—";
+  }
+  byId("player-evidence").append(table);
+}
+
+action("ask", "answer", "/api/analyst", () => ({question:byId("question").value}),
+  data => {
+    for (const result of Object.values(data.evidence)) {
+      if (result.source === "Sportmonks") {
+        const note = document.createElement("p");
+        note.textContent = "Sportmonks · " + (result.matches?.length
+          ? result.matches.map(match => match.starting_at.replace("T", " ") + " (fixture " + match.fixture_id + ")").join(" · ")
+          : (result.detail || "No matching fixture in the configured seasons."));
+        byId("player-evidence").append(note);
+      }
+      if (!Array.isArray(result.players) || !result.players.length) continue;
+      if (result.source === "Cricsheet IPL") {
+        appendEvidenceTable("IPL player profile · through " + result.data_through,
+          ["Player", "IPL teams", "Recorded matches", "Runs", "Highest score", "Wickets"],
+          result.players.map(player => [player.name, player.teams.join(", "),
+            player.matches_with_recorded_activity, player.runs, player.highest_score, player.wickets]));
+      } else if (typeof result.scope === "string" && typeof result.metric === "string") {
+        appendEvidenceTable(result.scope.replaceAll("_", " ") + " · " +
+          (result.season || ("through " + result.data_through)) + " · " + result.matches_in_scope + " matches",
+          ["Player", result.metric.replaceAll("_", " "), "Innings"],
+          result.players.map(player => [player.player, player[result.metric], player.innings]));
+      }
+    }
+    const source = data.source === "gemini" ? "Gemini" : "Fallback";
+    const diagnostic = data.gemini_status && data.gemini_status !== "ok" ? " (" + data.gemini_status + ")" : "";
+    return data.answer + " · " + source + diagnostic + (data.tools.length ? " · Evidence: " +
+      data.tools.map(name => name.replaceAll("_", " ")).join(", ") : "");
+  });
+
+async function loadPerformance() {
+  const response = await fetch("/api/performance");
+  if (!response.ok) throw Error("Performance data is unavailable.");
+  const {seasons} = await response.json();
+  populate("season", seasons.map(item => String(item.year)), String(seasons.at(-1).year));
+  function draw() {
+    const season = seasons.find(item => String(item.year) === byId("season").value);
+    const scores = byId("scores");
+    scores.replaceChildren();
+    for (const [key, label] of [["baseline", "50/50"], ["pre_toss", "Pre-toss"], ["post_toss", "Post-toss"]]) {
+      const row = scores.insertRow();
+      for (const value of [label, season.scores[key].log_loss, season.scores[key].brier]) row.insertCell().textContent = value;
+    }
+    byId("samples").textContent = season.matches + " evaluated matches";
+    const svg = byId("calibration");
+    svg.replaceChildren();
+    const shape = (tag, attrs, label) => {
+      const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+      if (label) node.textContent = label;
+      svg.append(node);
+    };
+    shape("path", {d:"M55 35 V235 H375", fill:"none", stroke:"#9db9ae"});
+    shape("line", {x1:55,y1:235,x2:375,y2:35,stroke:"#9db9ae","stroke-dasharray":"5 5"});
+    shape("text", {x:55,y:21,fill:"#eaf5ef"}, "Observed win rate");
+    shape("text", {x:140,y:280,fill:"#eaf5ef"}, "Predicted win probability");
+    for (const value of [0, 0.25, 0.5, 0.75, 1]) {
+      shape("text", {x:55+320*value,y:255,fill:"#9db9ae","text-anchor":"middle"}, value*100+"%");
+      shape("text", {x:48,y:239-200*value,fill:"#9db9ae","text-anchor":"end"}, value*100+"%");
+    }
+    for (const [key, color] of [["pre_toss","#9ee8b4"],["post_toss","#6ca9dd"]]) {
+      for (const point of season.scores[key].calibration) {
+        shape("circle", {cx:55+320*point.predicted,cy:235-200*point.observed,r:5,fill:color});
+      }
+    }
+  }
+  byId("season").addEventListener("change", draw);
+  draw();
+}
+loadPerformance().catch(error => { byId("samples").textContent = error.message; });
+</script>
+</body>
+</html>
